@@ -1,0 +1,6 @@
+{
+  "name": "FreeBleed",
+  "description": "Free multipurpose Discord bot with a web dashboard, custom branding and white-label bots",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
