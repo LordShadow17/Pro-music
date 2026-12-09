@@ -7,6 +7,7 @@ const { ChannelType, PermissionFlagsBits } = require('discord.js');
 const { db } = require('./db');
 const { embed } = require('./util');
 const safe = require('./safenet');
+const ytcookies = require('./ytcookies');
 const queues = new Map();
 const key = msg => msg.client.user.id + ':' + msg.guild.id;
 const MAX_TRACKS = 50;
@@ -14,7 +15,8 @@ try { db.exec('CREATE TABLE IF NOT EXISTS stayvc(k TEXT PRIMARY KEY, bot TEXT, g
 const saveStay = (gid, bot, guild, vc, text = '') => { try { db.prepare('INSERT INTO stayvc(k,bot,guild,vc,text) VALUES(?,?,?,?,?) ON CONFLICT(k) DO UPDATE SET vc=excluded.vc,text=excluded.text').run(gid, bot, guild, vc, text); } catch {} };
 const clearStay = gid => { try { db.prepare('DELETE FROM stayvc WHERE k=?').run(gid); } catch {} };
 // Loaded lazily so a missing music dependency never stops the rest of the bot.
-let V, play, scReady = null, ytBlockedUntil = 0;
+let V, play, scReady = null;
+const ytBlockedMap = new Map();
 const voice = () => V || (V = require('@discordjs/voice'));
 const yt = () => play || (play = require('play-dl'));
 const userError = m => Object.assign(new Error(m), { user: m });
@@ -24,13 +26,30 @@ const fmtDur = s => { s = Math.floor(s || 0); return s > 0 ? `${Math.floor(s / 6
 const YTDLP = () => process.env.YTDLP_PATH || 'yt-dlp';
 let ytdlpOk;
 const hasYtdlp = () => ytdlpOk ?? (ytdlpOk = (() => { try { return spawnSync(YTDLP(), ['--version'], { timeout: 5000 }).status === 0; } catch { return false; } })());
-const cookieArgs = () => process.env.YTDLP_COOKIES ? ['--cookies', process.env.YTDLP_COOKIES] : [];
-const ytAllowed = () => process.env.YTDLP_COOKIES || Date.now() >= ytBlockedUntil;
-const ytdlpSearch = q => new Promise((res, rej) => execFile(YTDLP(), ['--no-playlist', '--quiet', '--no-warnings', ...cookieArgs(), '--print', '%(title)s\t%(id)s\t%(duration_string)s', '--', 'ytsearch1:' + q], { timeout: 25000 }, (e, out) => {
-  if (e) return rej(e);
-  const [title, id, dur] = String(out).trim().split('\n')[0].split('\t');
-  res(/^[\w-]{11}$/.test(id || '') ? { title, url: `https://www.youtube.com/watch?v=${id}`, dur: dur || '?' } : null);
-}));
+const ytBucket = gid => ytcookies.hasOwn(gid) ? 'g:' + gid : (ytcookies.hasOwn('__global') ? 'global' : (process.env.YTDLP_COOKIES ? 'env' : 'anon'));
+const ytAllowed = gid => Date.now() >= (ytBlockedMap.get(ytBucket(gid)) || 0);
+const clearYtBlock = gid => { if (gid) ytBlockedMap.delete('g:' + gid); ytBlockedMap.delete('global'); ytBlockedMap.delete('anon'); };
+function stageCookieArgs(gid, dir) {
+  const c = ytcookies.getCookies(gid);
+  if (c?.text) {
+    const file = path.join(dir, 'cookies.txt');
+    fs.writeFileSync(file, c.text, { mode: 0o600 });
+    return ['--cookies', file];
+  }
+  return process.env.YTDLP_COOKIES ? ['--cookies', process.env.YTDLP_COOKIES] : [];
+}
+const ytdlpSearch = (q, gid) => new Promise((res, rej) => {
+  const ck = ytcookies.getCookies(gid);
+  const tmpDir = ck?.text ? fs.mkdtempSync(path.join(os.tmpdir(), 'fb-ys-')) : null;
+  const cleanTmp = () => { if (tmpDir) try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} };
+  const cArgs = tmpDir ? stageCookieArgs(gid, tmpDir) : (process.env.YTDLP_COOKIES ? ['--cookies', process.env.YTDLP_COOKIES] : []);
+  execFile(YTDLP(), ['--no-playlist', '--quiet', '--no-warnings', ...cArgs, '--print', '%(title)s\t%(id)s\t%(duration_string)s', '--', 'ytsearch1:' + q], { timeout: 25000 }, (e, out) => {
+    cleanTmp();
+    if (e) return rej(e);
+    const [title, id, dur] = String(out).trim().split('\n')[0].split('\t');
+    res(/^[\w-]{11}$/.test(id || '') ? { title, url: `https://www.youtube.com/watch?v=${id}`, dur: dur || '?' } : null);
+  });
+});
 async function initSc() {
   if (!scReady) scReady = (async () => {
     const cid = await yt().getFreeClientID();
@@ -52,12 +71,12 @@ function scoreTrack(q, r) {
     let hits = 0;
     for (const w of qt) if (tt.has(w)) hits++;
     if (hits === 0) return -999;
-    s += (hits / qt.length) * 100;
+    s += (hits / qt.length) * 100 - (qt.length - hits) * 35;
   }
   if (cq && (r.title || '').toLowerCase().includes(cq)) s += 15;
-  if (r.sec > 0 && r.sec <= 45 && !/\b(preview|snippet|ringtone)\b/i.test(q)) s -= 120;
+  if (r.sec > 0 && r.sec <= 45 && !/\b(preview|snippet|ringtone)\b/i.test(q)) s -= 80;
   if (r.sec > 900 && !/\b(hour|mix|set|album|podcast|live)\b/i.test(q)) s -= 40;
-  if (!ALT_RX.test(q) && ALT_RX.test(r.title || '')) s -= 50;
+  if (!ALT_RX.test(q) && ALT_RX.test(r.title || '')) s -= 75;
   if (!FLIP_RX.test(q) && FLIP_RX.test(r.title || '')) s -= 25;
   return s;
 }
@@ -93,11 +112,11 @@ async function scSearch(rawQ) {
   }
   return pack();
 }
-function ytdlpStream(url) {
+function ytdlpStream(url, gid) {
   return new Promise((resolve, reject) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-yt-'));
     const cleanTmp = () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} };
-    const args = ['-N', '2', '-P', `temp:${tmpDir}`, '-f', 'bestaudio/best', '-o', '-', '--no-playlist', '--no-warnings', '--socket-timeout', '10', '--retries', 'infinite', '--fragment-retries', 'infinite', '--retry-sleep', 'fragment:exp=1:5', ...cookieArgs(), '--', url];
+    const args = ['-N', '2', '-P', `temp:${tmpDir}`, '-f', 'bestaudio/best', '-o', '-', '--no-playlist', '--no-warnings', '--socket-timeout', '10', '--retries', 'infinite', '--fragment-retries', 'infinite', '--retry-sleep', 'fragment:exp=1:5', ...stageCookieArgs(gid, tmpDir), '--', url];
     const p = spawn(YTDLP(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const out = new PassThrough({ highWaterMark: 16 << 20 });
     let started = false, killed = false, errText = '';
@@ -122,7 +141,7 @@ function ytdlpStream(url) {
       cleanTmp();
       if (!started) {
         const msg = errText.trim().split('\n').filter(l => !l.startsWith('[')).pop() || `yt-dlp exited with code ${code}`;
-        if (/bot|sign in|cookies/i.test(errText) && /(youtube\.com|youtu\.be)/i.test(url)) ytBlockedUntil = Date.now() + 1800000;
+        if (/bot|sign in|cookies/i.test(errText) && /(youtube\.com|youtu\.be)/i.test(url)) ytBlockedMap.set(ytBucket(gid), Date.now() + 1800000);
         reject(new Error(msg));
       } else if (code && code !== 0 && !killed) {
         console.error('ytdlp mid-exit:', code, errText.trim().split('\n').slice(-2).join(' | '));
@@ -138,16 +157,16 @@ function ytId(u) {
   else if (h === 'youtube.com') id = u.searchParams.get('v') || (u.pathname.match(/^\/(?:shorts|embed|live|v)\/([\w-]{11})/) || [])[1];
   return /^[\w-]{11}$/.test(id || '') ? id : null;
 }
-async function search(q) {
+async function search(q, gid) {
   const cq = cleanQuery(q) || q;
-  if (!ytAllowed()) {
+  if (!ytAllowed(gid)) {
     const sc = await scSearch(cq).catch(() => null);
     if (sc) return sc;
   }
   try { const r = await yt().search(q, { limit: 1, source: { youtube: 'video' } }); if (r[0]) return { title: r[0].title, url: r[0].url, dur: r[0].durationRaw, query: cq }; }
   catch (e) { if (!hasYtdlp()) throw e; }
   if (!hasYtdlp()) return null;
-  try { const r = await ytdlpSearch(q); if (r) return { ...r, query: cq }; } catch {}
+  try { const r = await ytdlpSearch(q, gid); if (r) return { ...r, query: cq }; } catch {}
   return scSearch(cq).catch(() => null);
 }
 async function video(id) {
@@ -195,7 +214,7 @@ async function spotify({ type, id }) {
   return { name: type === 'track' ? '' : (name || `the ${type}`), songs: tracks.map(t => { const label = [t.artist, t.title].filter(Boolean).join(' - '); return { title: label, query: label, dur: '?', lazy: true }; }) };
 }
 
-async function resolve(q) {
+async function resolve(q, gid) {
   const sp = spotifyRef(q); if (sp) return spotify(sp);
   if (/^https?:\/\//i.test(q)) {
     let u; try { u = new URL(q); } catch { throw userError('That link is not valid.'); }
@@ -204,7 +223,7 @@ async function resolve(q) {
     if (/(^|\.)spotify\.(com|link)$/i.test(u.hostname)) throw userError('That Spotify link type is not supported. Use a track, album or playlist link.');
     return { songs: [{ title: (decodeURIComponent(u.pathname.split('/').pop() || '') || u.hostname).slice(0, 80), url: q, dur: 'stream', direct: true }] };
   }
-  const s = await search(q); return { songs: s ? [s] : [] };
+  const s = await search(q, gid); return { songs: s ? [s] : [] };
 }
 
 // ---- Playing ----
@@ -271,19 +290,27 @@ function cleanResource(inputStream, baseKill, vol = 60) {
     const args = [
       '-i', 'pipe:0', '-vn', '-loglevel', 'error',
       '-af', af,
-      '-c:a', 'libopus', '-b:a', '128k', '-vbr', 'constrained', '-compression_level', '5',
+      '-c:a', 'libopus', '-b:a', '96k', '-vbr', 'constrained', '-compression_level', '5',
       '-application', 'audio', '-frame_duration', '20', '-page_duration', '20000',
       '-ar', '48000', '-ac', '2', '-f', 'opus', 'pipe:1'
     ];
     const f = spawn(ff, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     const oggOut = new PassThrough({ highWaterMark: 64 * 1024 });
-    let started = false, ferr = '';
+    let started = false, preBytes = 0, ferr = '';
     const cleanup = () => {
       try { inputStream.unpipe?.(f.stdin); } catch {}
       try { baseKill?.(); } catch {}
       try { inputStream.destroy?.(); } catch {}
       try { f.kill(); } catch {}
       try { oggOut.destroy(); } catch {}
+    };
+    const startResource = () => {
+      if (started) return;
+      started = true;
+      clearTimeout(timer);
+      const r = V.createAudioResource(oggOut, { inputType: V.StreamType.OggOpus, inlineVolume: false });
+      r.cleanup = cleanup;
+      resolve(r);
     };
     const timer = setTimeout(() => {
       if (!started) { cleanup(); reject(new Error('Timed out encoding audio stream.')); }
@@ -294,17 +321,15 @@ function cleanResource(inputStream, baseKill, vol = 60) {
     f.stderr.on('data', d => { if (ferr.length < 400) ferr += d.toString(); });
     f.on('error', e => { clearTimeout(timer); if (!started) { cleanup(); reject(e); } else oggOut.destroy(e); });
     f.stdout.on('data', chunk => {
-      if (!started) {
-        started = true;
-        clearTimeout(timer);
-        const r = V.createAudioResource(oggOut, { inputType: V.StreamType.OggOpus, inlineVolume: false });
-        r.cleanup = cleanup;
-        resolve(r);
-      }
+      preBytes += chunk.length;
       if (!oggOut.write(chunk)) f.stdout.pause();
+      if (!started && preBytes >= 4096) startResource();
     });
     oggOut.on('drain', () => f.stdout.resume());
-    f.stdout.on('end', () => oggOut.end());
+    f.stdout.on('end', () => {
+      if (!started && preBytes > 0) startResource();
+      oggOut.end();
+    });
     f.on('close', code => {
       clearTimeout(timer);
       if (!started) {
@@ -314,30 +339,30 @@ function cleanResource(inputStream, baseKill, vol = 60) {
     });
   });
 }
-async function resource(song, vol = 60) {
+async function resource(song, vol = 60, guildId = null) {
   const V = voice();
   if (song.direct) return cleanResource(await safe.audio(song.url), null, vol);
   if (hasYtdlp()) {
     const isYt = /(youtube\.com|youtu\.be)/i.test(song.url || '');
     const rawFallback = (song.query || '').replace(/\s+audio$/i, '') || (song.title && !/^https?:\/\//i.test(song.title) ? song.title : '');
     const fallbackQuery = cleanQuery(rawFallback) || rawFallback;
-    if (isYt && !ytAllowed() && fallbackQuery) {
+    if (isYt && !ytAllowed(guildId) && fallbackQuery) {
       const sc = await scSearch(fallbackQuery).catch(() => null);
       if (sc) {
         Object.assign(song, { url: sc.url, dur: sc.dur, title: sc.title, preview: sc.preview });
-        const y = await ytdlpStream(sc.url);
+        const y = await ytdlpStream(sc.url, guildId);
         return cleanResource(y.stream, y.kill, vol);
       }
     }
     try {
-      const y = await ytdlpStream(song.url);
+      const y = await ytdlpStream(song.url, guildId);
       return cleanResource(y.stream, y.kill, vol);
     } catch (e) {
       if (isYt && fallbackQuery) {
         const sc = await scSearch(fallbackQuery).catch(() => null);
         if (sc) {
           Object.assign(song, { url: sc.url, dur: sc.dur, title: sc.title, preview: sc.preview });
-          const y = await ytdlpStream(sc.url);
+          const y = await ytdlpStream(sc.url, guildId);
           return cleanResource(y.stream, y.kill, vol);
         }
       }
@@ -362,14 +387,14 @@ async function next(gid) {
   let res = null;
   try {
     if (song.lazy) {
-      const r = await search(song.query).catch(() => null);
+      const r = await search(song.query, q.guild?.id).catch(() => null);
       if (!r) throw new Error('no match found');
       Object.assign(song, { url: r.url, dur: r.dur, preview: r.preview, lazy: false });
     }
     const V = voice();
     let cancelled = false;
     const readyP = ensureReady(q);
-    const resP = resource(song, q.volume).then(r => {
+    const resP = resource(song, q.volume, q.guild?.id).then(r => {
       if (cancelled || queues.get(gid) !== q || q.seq !== seq) { try { r?.cleanup?.(); } catch {} return null; }
       res = r; return r;
     });
@@ -377,7 +402,7 @@ async function next(gid) {
     catch (err) { cancelled = true; throw err; }
     if (queues.get(gid) !== q || q.seq !== seq || !res) { res?.cleanup?.(); return; }
     res.volume?.setVolume(q.volume / 100); q.res = res; q.loading = false; q.player.play(res);
-    const note = song.preview ? '\n*(30s SoundCloud Go+ preview — add YouTube cookies on the host for full tracks)*' : '';
+    const note = song.preview ? '\n*(30s SoundCloud Go+ preview — add YouTube cookies in the dashboard for full tracks)*' : '';
     if (q.loop !== 'song') q.channel?.send({ embeds: [embed(q.guild, `[${song.title}](${song.url}) \`${song.dur}\`${note}`, '🎶 Now playing')] }).catch(() => {});
   } catch (e) {
     try { res?.cleanup?.(); } catch {}
@@ -456,7 +481,7 @@ async function add(msg, query) {
     const busy = q.current && vcHumans(msg.guild, q.conn.joinConfig.channelId) > 0;
     if (busy) return 'I am currently playing in another voice channel. Join that channel or wait until it finishes or empties.';
   }
-  let found; try { found = await resolve(query.trim()); } catch (e) { return e.user || "I couldn't look that up right now. Try again, or use a direct audio link."; }
+  let found; try { found = await resolve(query.trim(), msg.guild.id); } catch (e) { return e.user || "I couldn't look that up right now. Try again, or use a direct audio link."; }
   if (!found.songs.length) return 'No results found. Try different words or a link.';
   q = queues.get(gid);
   if (q && q.conn.state.status === V.VoiceConnectionStatus.Destroyed) {
@@ -493,4 +518,4 @@ const need = msg => {
   if (msg.member.voice.channelId !== q.conn.joinConfig.channelId) return { err: 'Join my voice channel first.' };
   return { q };
 };
-module.exports = { add, need, destroy, restore, queues, key };
+module.exports = { add, need, destroy, restore, clearYtBlock, queues, key };

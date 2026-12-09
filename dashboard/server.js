@@ -4,6 +4,8 @@ const { getGuild, setGuild, saveGuild, getBotPrefix } = require('../src/db');
 const { applyBrand } = require('../src/util');
 const safe = require('../src/safenet');
 const ai = require('../src/ai');
+const ytcookies = require('../src/ytcookies');
+const music = require('../src/music');
 const crypto = require('crypto');
 const { sessionSecret } = require('../src/secret');
 
@@ -23,6 +25,9 @@ input:not([type=checkbox]),select,textarea{width:100%;background:#0b0e13;color:v
 input:focus,select:focus,textarea:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--a);outline-offset:1px}
 input[type=color]{padding:2px;height:40px;width:80px}
 .btn{display:inline-block;background:var(--a);color:#0b0e13;border:0;border-radius:6px;padding:10px 18px;text-decoration:none;cursor:pointer;font:inherit;font-weight:700}
+.btn2{background:#1b2230;color:var(--tx);border:1px solid var(--ln)}
+.ytbox{background:#0b0e13;border:1px solid var(--ln);border-radius:6px;padding:12px 14px;margin-top:12px}
+.ytok{border-color:#2b6b45}.ytbad{border-color:#7d333b}
 .bar{position:fixed;left:0;right:0;bottom:0;background:#0b0e13ee;border-top:1px solid var(--ln);padding:12px 20px;display:flex;justify-content:flex-end;gap:14px;align-items:center}
 .pv{border-left:4px solid var(--a);background:#0b0e13;padding:10px 14px;border-radius:0 6px 6px 0;margin-bottom:18px}.pv small{color:var(--mu);display:block;margin-top:4px}
 .row{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid var(--ln)}
@@ -71,19 +76,35 @@ module.exports = (client, manager) => {
   const CLIENT_ID = process.env.CLIENT_ID || client.user.id, DASHBOARD_URL = (process.env.DASHBOARD_URL || `http://localhost:${PORT || 3000}`).replace(/\/$/, '');
   if (!CLIENT_SECRET) { console.warn('Dashboard disabled: set CLIENT_SECRET in .env (Discord Developer Portal, OAuth2 tab).'); return; }
   const secure = DASHBOARD_URL.startsWith('https');
-  const redirect = `${DASHBOARD_URL}/callback`, origin = new URL(DASHBOARD_URL).origin;
+  const origin = new URL(DASHBOARD_URL).origin, devHost = new URL(DASHBOARD_URL).host.toLowerCase();
+  const preHost = devHost.startsWith('ais-dev-') ? `ais-pre-${devHost.slice(8)}` : '';
+  const allowedHosts = new Set([devHost, preHost].filter(Boolean));
+  const reqBase = req => {
+    const fwd = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim().toLowerCase();
+    if (fwd && allowedHosts.has(fwd)) {
+      const proto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim().toLowerCase();
+      return `${proto === 'https' || secure ? 'https' : 'http'}://${fwd}`;
+    }
+    return DASHBOARD_URL;
+  };
   const app = express();
   if (secure) app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use((req, res, next) => { res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin', 'Cache-Control': 'no-store' }); next(); });
-  app.use(express.json({ limit: '100kb' }));
+  app.use((req, res, next) => { res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'Cache-Control': 'no-store' }); next(); });
+  app.use(express.json({ limit: '512kb' }));
   app.use((req, res, next) => { // block cross-site form posts
     const o = req.get('origin');
-    if (req.method === 'POST' && o && o !== origin && (() => { try { return new URL(o).host !== req.get('host'); } catch { return true; } })()) return res.status(403).json({ error: 'Cross-site request blocked.' });
+    if (req.method === 'POST' && o && o !== origin) {
+      const reqHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim().toLowerCase();
+      try {
+        const oHost = new URL(o).host.toLowerCase();
+        if (oHost !== reqHost && !allowedHosts.has(oHost)) return res.status(403).json({ error: 'Cross-site request blocked.' });
+      } catch { return res.status(403).json({ error: 'Cross-site request blocked.' }); }
+    }
     next();
   });
   const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
-  app.use(session({ secret: sessionSecret(), store: new (require('./store')(session))(), resave: false, saveUninitialized: false, cookie: { sameSite: 'lax', httpOnly: true, secure, maxAge: 6048e5 } }));
+  app.use(session({ secret: sessionSecret(), store: new (require('./store')(session))(), resave: false, saveUninitialized: false, cookie: { sameSite: secure ? 'none' : 'lax', partitioned: secure, httpOnly: true, secure, maxAge: 6048e5 } }));
   app.use('/api', (req, res, next) => req.method === 'POST' && !req.is('application/json') ? res.status(415).json({ error: 'JSON only' }) : next());
 
   const auth = (req, res, next) => req.session.user ? next() : req.path.startsWith('/api') ? res.status(401).json({ error: 'Your login expired. Reload the page and log in again.' }) : res.redirect('/login');
@@ -95,19 +116,22 @@ module.exports = (client, manager) => {
   };
 
   app.get('/', (req, res) => req.session.user ? res.redirect('/dashboard') : res.send(page(client.user.username, `<div class="hero"><h1>${esc(client.user.username)}</h1>
-    <p>Moderation, welcome messages, levels, giveaways, tickets and antinuke. Free, with your own colors and footer on every embed.</p><a class="btn" href="/login">Log in with Discord</a></div>`)));
+    <p>Moderation, welcome messages, levels, giveaways, tickets and antinuke. Free, with your own colors and footer on every embed.</p><a class="btn" href="/login" onclick="if(window.self!==window.top){window.open(this.href,'_blank','noopener');return false;}">Log in with Discord</a></div>`)));
 
   app.get('/login', (req, res) => {
+    const redirectUri = `${reqBase(req)}/callback`;
     req.session.oauth = crypto.randomBytes(16).toString('hex');
-    res.redirect(`https://discord.com/oauth2/authorize?client_id=${CLIENT_ID}&response_type=code&scope=identify%20guilds&state=${req.session.oauth}&redirect_uri=${encodeURIComponent(redirect)}`);
+    req.session.oauthRedirect = redirectUri;
+    res.redirect(`https://discord.com/oauth2/authorize?client_id=${CLIENT_ID}&response_type=code&scope=identify%20guilds&state=${req.session.oauth}&redirect_uri=${encodeURIComponent(redirectUri)}`);
   });
   app.get('/logout', (req, res) => req.session.destroy(() => res.redirect('/')));
   app.get('/callback', async (req, res) => {
     try {
       if (!req.query.code || !req.query.state || req.query.state !== req.session.oauth) return res.status(400).send('Login expired or was cancelled. <a href="/login">Try again</a>');
-      delete req.session.oauth;
+      const redirectUri = req.session.oauthRedirect || `${reqBase(req)}/callback`;
+      delete req.session.oauth; delete req.session.oauthRedirect;
       const t = await (await fetch(`${API}/oauth2/token`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ client_id: CLIENT_ID, client_secret: CLIENT_SECRET, grant_type: 'authorization_code', code: req.query.code, redirect_uri: redirect }) })).json();
+        body: new URLSearchParams({ client_id: CLIENT_ID, client_secret: CLIENT_SECRET, grant_type: 'authorization_code', code: req.query.code, redirect_uri: redirectUri }) })).json();
       if (!t.access_token) throw new Error('no access token');
       const h = { Authorization: `Bearer ${t.access_token}` };
       const user = await (await fetch(`${API}/users/@me`, { headers: h })).json();
@@ -122,7 +146,7 @@ module.exports = (client, manager) => {
   app.get('/dashboard', auth, (req, res) => {
     const rows = req.session.guilds.filter(g => manages(req, g.id)).map(g => manager.findGuild(g.id)
       ? `<div class="row"><span>${esc(g.name)}</span><a class="btn" href="/guild/${g.id}">Manage</a></div>`
-      : `<div class="row"><span>${esc(g.name)}</span><a href="https://discord.com/oauth2/authorize?client_id=${CLIENT_ID}&permissions=8&scope=bot%20applications.commands&guild_id=${g.id}">Add the bot</a></div>`).join('');
+      : `<div class="row"><span>${esc(g.name)}</span><a href="https://discord.com/oauth2/authorize?client_id=${CLIENT_ID}&permissions=8&scope=bot%20applications.commands&guild_id=${g.id}" target="_blank" rel="noopener">Add the bot</a></div>`).join('');
     res.send(page('Servers', `<div class="hero"><h1>Your servers</h1><p>Signed in as ${esc(req.session.user.username)}. <a href="/bots">Your bots</a> · <a href="/logout">Log out</a>${req.session.user.id === OWNER_ID ? ' · <a href="/admin">Bot identity</a>' : ''}</p>${rows || '<p>No servers where you can manage settings.</p>'}</div>`));
   });
 
@@ -135,7 +159,11 @@ module.exports = (client, manager) => {
       const def = getBotPrefix(bc.user.id), override = s.botPrefixes?.[bc.user.id] || '';
       return field(`Command prefix (${esc(bc.user.username)})`, txt(`botPrefixes.${bc.user.id}`, override, `Bot default: ${def}`), `Server override (up to 5 chars). Leave empty to use ${esc(bc.user.username)}'s prefix (${esc(def)}).`);
     }).join('');
-    res.send(page(g.name, `<div class="wrap"><nav><b>${esc(g.name)}</b><a href="#brand">Branding</a><a href="#ai">Auto setup with AI</a><a href="#welcome">Welcome</a><a href="#roles">Autoroles</a><a href="#logs">Logging</a><a href="#levels">Levels</a><a href="#star">Starboard</a><a href="#eco">Economy</a><a href="#nuke">Antinuke</a><a href="/dashboard">All servers</a></nav>
+    const ytInfo = ytcookies.info(g.id);
+    const ytHint = ytInfo.has
+      ? `Saved for this server (${ytInfo.meta?.activeCount || 0} active cookies${ytInfo.meta?.youtubeOk === true ? ', verified working' : ytInfo.meta?.youtubeOk === false ? ', failed last check' : ''}). Paste new cookies to replace them.`
+      : (ytInfo.hasGlobal ? 'Using global bot-owner cookies by default. Paste cookies here to override for this server.' : 'No cookies saved yet. Add YouTube cookies so full tracks play instead of 30s SoundCloud previews.');
+    res.send(page(g.name, `<div class="wrap"><nav><b>${esc(g.name)}</b><a href="#brand">Branding</a><a href="#ai">Auto setup with AI</a><a href="#yt">YouTube cookies</a><a href="#welcome">Welcome</a><a href="#roles">Autoroles</a><a href="#logs">Logging</a><a href="#levels">Levels</a><a href="#star">Starboard</a><a href="#eco">Economy</a><a href="#nuke">Antinuke</a><a href="/dashboard">All servers</a></nav>
 <form id="f"><main>
 <section id="brand"><h1>Branding</h1><div class="pv"><b>Banned someone</b><br>This is how your embeds look.<small id="pf">${esc(s.footer)}</small></div>
 ${field('Embed color', `<input type="color" name="color" value="${esc(s.color)}">`)}${field('Embed footer', txt('footer', s.footer, 'Powered by your server'))}
@@ -146,6 +174,11 @@ ${field('OpenAI API key', '<input type="password" id="ak" autocomplete="off" pla
 ${field('Model', `<input id="am" value="${esc(ai.info(g.id).model)}">`, 'Any chat model your key can use.')}
 <button type="button" class="btn" id="aa">Analyze my server</button> <button type="button" class="btn" id="ab" hidden>Apply this setup</button> <button type="button" id="af" style="background:none;border:0;color:var(--mu);cursor:pointer;font:inherit;text-decoration:underline">Remove saved key</button>
 <p id="as" style="color:var(--mu)"></p><div id="ap"></div></section>
+<section id="yt"><h2>YouTube cookies</h2>
+<p style="color:var(--mu)">Gives the music player YouTube cookies so YouTube and Spotify links stream full songs instead of falling back to 30-second previews. Export cookies from a signed-in YouTube tab (using Get cookies.txt LOCALLY or Cookie-Editor) and paste or load the file below.</p>
+<label class="f"><span>Cookie file or paste box</span><input type="file" id="ytfile" accept=".txt,.json,text/plain,application/json" style="margin-bottom:8px;padding:6px"><textarea id="ytc" rows="5" autocomplete="off" spellcheck="false" placeholder="Paste Netscape cookies.txt, JSON cookie array, or Cookie header..."></textarea><small id="ythint">${esc(ytHint)} Stored encrypted and never shown back.</small></label>
+<button type="button" class="btn" id="yta">Analyze cookies</button> <button type="button" class="btn btn2" id="yts">Save cookies</button> <button type="button" id="ytf" style="background:none;border:0;color:var(--mu);cursor:pointer;font:inherit;text-decoration:underline">Remove saved cookies</button>
+<p id="ytmsg" style="color:var(--mu)"></p><div id="ytres"></div></section>
 <section id="welcome"><h2>Welcome and leave</h2>${field('Welcome channel', sel('welcome.channel', ch, s.welcome.channel))}
 ${field('Welcome message', `<textarea name="welcome.message" rows="3">${esc(s.welcome.message)}</textarea>`, 'Variables: {user} {name} {server} {count}')}
 ${field('Leave channel', sel('leave.channel', ch, s.leave.channel))}${field('Leave message', `<textarea name="leave.message" rows="2">${esc(s.leave.message)}</textarea>`)}</section>
@@ -167,7 +200,24 @@ function list(a){var u=document.createElement('ul');a.forEach(function(t){var l=
 ['ak','am'].forEach(function(i){$(i).onkeydown=function(e){if(e.key==='Enter')e.preventDefault();};});
 $('aa').onclick=function(){$('as').textContent='Analyzing your server...';post('plan',{key:$('ak').value,model:$('am').value}).then(function(j){if(!j.ok){$('as').textContent=j.error||'Something went wrong.';return;}list(j.lines);$('ab').hidden=false;$('ak').value='';$('as').textContent='Review the plan, then apply it.';});};
 $('ab').onclick=function(){if(!confirm('Apply this setup to your server? It only adds channels, roles and settings.'))return;$('as').textContent='Applying...';post('apply').then(function(j){if(!j.ok){$('as').textContent=j.error||'Something went wrong.';return;}list(j.log.map(function(x){return (x.ok?'Done: ':'Problem: ')+x.text;}));$('ab').hidden=true;$('as').textContent='Finished. Reload this page to see the new settings.';});};
-$('af').onclick=function(){post('forget').then(function(){$('as').textContent='Saved key removed.';});};})();</script>`, s.color));
+$('af').onclick=function(){post('forget').then(function(){$('as').textContent='Saved key removed.';});};})();</script>
+<script>(function(){var b='/api/guild/${g.id}/yt/',$=function(i){return document.getElementById(i)};
+function post(p,body){return fetch(b+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}).then(function(r){return r.json().catch(function(){return {};}).then(function(j){j.ok=r.ok;return j;});}).catch(function(){return {ok:false,error:'Network error. Try again.'};});}
+function render(j){var box=document.createElement('div');box.className='ytbox '+(j.youtubeOk?'ytok':'ytbad');
+var h=document.createElement('b');h.textContent=j.youtubeStatus||'Analysis complete';box.appendChild(h);
+var u=document.createElement('ul');u.style.margin='8px 0 0';u.style.paddingLeft='18px';
+var rows=['Source: '+(j.source==='saved'?'Saved cookies':'Pasted cookies')+' ('+(j.format||'unknown')+')',
+'YouTube/Google cookies: '+j.ytCount+' total, '+j.activeCount+' active, '+j.expiredCount+' expired',
+'Auth session cookies found: '+(j.authFound&&j.authFound.length?j.authFound.join(', '):'none'),
+'Earliest auth expiry: '+(j.earliestExpiry||'session / none')];
+rows.concat(j.warnings||[]).forEach(function(t){var li=document.createElement('li');li.textContent=t;u.appendChild(li);});
+box.appendChild(u);$('ytres').replaceChildren(box);}
+$('ytfile').onchange=function(e){var f=e.target.files&&e.target.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){$('ytc').value=String(rd.result||'');$('ytmsg').textContent='Loaded '+f.name+'. Click Analyze cookies or Save cookies.';};rd.readAsText(f);};
+$('yta').onclick=function(){$('yta').disabled=true;$('ytmsg').textContent='Analyzing cookies and testing live YouTube playback...';
+post('analyze',{cookies:$('ytc').value}).then(function(j){$('yta').disabled=false;if(!j.ok){$('ytmsg').textContent=j.error||'Could not analyze cookies.';$('ytres').replaceChildren();return;}$('ytmsg').textContent='';render(j);});};
+$('yts').onclick=function(){$('yts').disabled=true;$('ytmsg').textContent='Saving cookies...';
+post('save',{cookies:$('ytc').value}).then(function(j){$('yts').disabled=false;if(!j.ok){$('ytmsg').textContent=j.error||'Could not save cookies.';return;}$('ytc').value='';$('ytfile').value='';$('ytmsg').textContent='Saved encrypted ('+j.meta.activeCount+' active YouTube cookies).';$('ythint').textContent='Saved for this server ('+j.meta.activeCount+' active cookies). Stored encrypted and never shown back.';});};
+$('ytf').onclick=function(){post('forget').then(function(j){$('ytmsg').textContent=j.ok?'Saved YouTube cookies removed.':'Could not remove cookies.';$('ytres').replaceChildren();$('ythint').textContent='No server-specific cookies saved. Stored encrypted and never shown back.';});};})();</script>`, s.color));
   });
 
   app.post('/api/guild/:id', auth, guildAccess, wrap(async (req, res) => {
@@ -194,9 +244,30 @@ $('af').onclick=function(){post('forget').then(function(){$('as').textContent='S
 
   app.get('/admin', auth, (req, res) => {
     if (req.session.user.id !== OWNER_ID) return res.status(403).send('Owner only');
-    const b = getGuild('__global').brand || {}, def = process.env.DEFAULT_PREFIX || ',';
-    res.send(page('Bot identity', `<div class="hero"><h1>Bot identity</h1><p>Applies to the main bot everywhere. Discord rate-limits name changes.</p><form id="f">
-${field('Bot name', txt('name', b.name || client.user.username))}${field('Command prefix', txt('prefix', b.prefix || '', def), `Up to 5 characters. Leave empty for default (${esc(def)}).`)}${field('Avatar image URL', txt('avatar', b.avatar || '', 'https://...'))}${field('Status text', txt('status', b.status || '', 'Playing ,help'))}</form><a href="/dashboard">Back</a></div>${SAVE_JS('/api/admin')}`));
+    const b = getGuild('__global').brand || {}, def = process.env.DEFAULT_PREFIX || ',', ytInfo = ytcookies.info('__global');
+    const ytHint = ytInfo.has ? `Global cookies saved (${ytInfo.meta?.activeCount || 0} active${ytInfo.meta?.youtubeOk === true ? ', verified working' : ytInfo.meta?.youtubeOk === false ? ', failed last check' : ''}).` : 'No global cookies saved yet.';
+    res.send(page('Bot identity', `<div class="hero" style="margin:6vh auto 110px"><h1>Bot identity</h1><p>Applies to the main bot everywhere. Discord rate-limits name changes.</p><form id="f">
+${field('Bot name', txt('name', b.name || client.user.username))}${field('Command prefix', txt('prefix', b.prefix || '', def), `Up to 5 characters. Leave empty for default (${esc(def)}).`)}${field('Avatar image URL', txt('avatar', b.avatar || '', 'https://...'))}${field('Status text', txt('status', b.status || '', 'Playing ,help'))}</form>
+<section style="margin-top:24px"><h2>Global YouTube cookies</h2><p style="color:var(--mu)">Used by all bots and servers that do not set their own cookies.</p>
+<label class="f"><span>Cookie file or paste box</span><input type="file" id="ytfile" accept=".txt,.json,text/plain,application/json" style="margin-bottom:8px;padding:6px"><textarea id="ytc" rows="5" autocomplete="off" spellcheck="false" placeholder="Paste Netscape cookies.txt, JSON cookie array, or Cookie header..."></textarea><small id="ythint">${esc(ytHint)} Stored encrypted and never shown back.</small></label>
+<button type="button" class="btn" id="yta">Analyze cookies</button> <button type="button" class="btn btn2" id="yts">Save cookies</button> <button type="button" id="ytf" style="background:none;border:0;color:var(--mu);cursor:pointer;font:inherit;text-decoration:underline">Remove saved cookies</button>
+<p id="ytmsg" style="color:var(--mu)"></p><div id="ytres"></div></section>
+<a href="/dashboard">Back</a></div>${SAVE_JS('/api/admin')}<script>(function(){var b='/api/admin/yt/',$=function(i){return document.getElementById(i)};
+function post(p,body){return fetch(b+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}).then(function(r){return r.json().catch(function(){return {};}).then(function(j){j.ok=r.ok;return j;});}).catch(function(){return {ok:false,error:'Network error. Try again.'};});}
+function render(j){var box=document.createElement('div');box.className='ytbox '+(j.youtubeOk?'ytok':'ytbad');
+var h=document.createElement('b');h.textContent=j.youtubeStatus||'Analysis complete';box.appendChild(h);
+var u=document.createElement('ul');u.style.margin='8px 0 0';u.style.paddingLeft='18px';
+['Source: '+(j.source==='saved'?'Saved cookies':'Pasted cookies')+' ('+(j.format||'unknown')+')',
+'YouTube/Google cookies: '+j.ytCount+' total, '+j.activeCount+' active, '+j.expiredCount+' expired',
+'Auth session cookies found: '+(j.authFound&&j.authFound.length?j.authFound.join(', '):'none'),
+'Earliest auth expiry: '+(j.earliestExpiry||'session / none')].concat(j.warnings||[]).forEach(function(t){var li=document.createElement('li');li.textContent=t;u.appendChild(li);});
+box.appendChild(u);$('ytres').replaceChildren(box);}
+$('ytfile').onchange=function(e){var f=e.target.files&&e.target.files[0];if(!f)return;var rd=new FileReader();rd.onload=function(){$('ytc').value=String(rd.result||'');$('ytmsg').textContent='Loaded '+f.name+'. Click Analyze cookies or Save cookies.';};rd.readAsText(f);};
+$('yta').onclick=function(){$('yta').disabled=true;$('ytmsg').textContent='Analyzing cookies and testing live YouTube playback...';
+post('analyze',{cookies:$('ytc').value}).then(function(j){$('yta').disabled=false;if(!j.ok){$('ytmsg').textContent=j.error||'Could not analyze cookies.';$('ytres').replaceChildren();return;}$('ytmsg').textContent='';render(j);});};
+$('yts').onclick=function(){$('yts').disabled=true;$('ytmsg').textContent='Saving cookies...';
+post('save',{cookies:$('ytc').value}).then(function(j){$('yts').disabled=false;if(!j.ok){$('ytmsg').textContent=j.error||'Could not save cookies.';return;}$('ytc').value='';$('ytfile').value='';$('ytmsg').textContent='Saved global cookies encrypted ('+j.meta.activeCount+' active).';$('ythint').textContent='Global cookies saved ('+j.meta.activeCount+' active). Stored encrypted and never shown back.';});};
+$('ytf').onclick=function(){post('forget').then(function(j){$('ytmsg').textContent=j.ok?'Global YouTube cookies removed.':'Could not remove cookies.';$('ytres').replaceChildren();$('ythint').textContent='No global cookies saved yet.';});};})();</script>`));
   });
   app.post('/api/admin', auth, wrap(async (req, res) => {
     if (req.session.user.id !== OWNER_ID) return res.status(403).json({ error: 'Owner only.' });
@@ -222,7 +293,7 @@ ${field('Bot name', txt('name', b.name || client.user.username))}${field('Comman
     const cards = mine.map(b => `<section><h2>${esc(b.name)} <small style="color:var(--mu)">${b.online ? 'online' : 'offline' + (b.error ? ': ' + esc(b.error) : '')}</small></h2>
 <form data-url="/api/bots/${b.id}">${field('Name', txt('name', b.name))}${field('Command prefix', txt('prefix', b.prefix || '', def), `Up to 5 characters. Leave empty for default (${esc(def)}).`)}${field('Avatar image URL', txt('avatar', b.avatar, 'https://...'))}${field('Status text', txt('status', b.status))}
 <button class="btn">Save changes</button> <button type="button" class="btn" style="background:#3a2024;color:#f2c4c4" data-del="${b.id}">Remove bot</button> <span class="msg"></span></form>
-<p><a href="${manager.invite(b.id)}">Invite this bot to a server</a></p></section>`).join('');
+<p><a href="${manager.invite(b.id)}" target="_blank" rel="noopener">Invite this bot to a server</a></p></section>`).join('');
     const add = manager.canAdd(u) ? `<section><h2>Add your own bot</h2>
 <p style="color:var(--mu)">Create an application at discord.com/developers, add a Bot, turn on <b>Server Members Intent</b> and <b>Message Content Intent</b>, then paste its token. Only add bots you own.</p>
 <form data-url="/api/bots" data-reload="1">${field('Bot token', '<input type="password" name="token" autocomplete="off" required>', 'Stored encrypted. Only you can use it, and it is never shown again.')}
@@ -275,6 +346,48 @@ document.querySelectorAll('button[data-del]').forEach(x=>x.addEventListener('cli
     catch (e) { res.status(400).json({ error: e.message }); }
   });
   app.post('/api/guild/:id/ai/forget', auth, guildAccess, (req, res) => { ai.forget(req.g.id); res.json({ ok: true }); });
+
+  // ---- YouTube cookies (encrypted per server or globally, with live yt-dlp analyzer) ----
+  const ytRate = new Map();
+  const ytThrottle = k => { const a = (ytRate.get(k) || []).filter(t => Date.now() - t < 6e5); if (a.length >= 10) return false; a.push(Date.now()); ytRate.set(k, a); return true; };
+  app.post('/api/guild/:id/yt/analyze', auth, guildAccess, wrap(async (req, res) => {
+    if (!ytThrottle(req.g.id)) return res.status(429).json({ error: 'Too many cookie checks. Try again in a few minutes.' });
+    try {
+      const r = await ytcookies.analyzeCookies(req.g.id, req.body?.cookies);
+      if (r.youtubeOk && r.source === 'saved') music.clearYtBlock(req.g.id);
+      res.json(r);
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  }));
+  app.post('/api/guild/:id/yt/save', auth, guildAccess, (req, res) => {
+    try {
+      const meta = ytcookies.saveCookies(req.g.id, req.body?.cookies);
+      music.clearYtBlock(req.g.id);
+      res.json({ ok: true, meta });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+  app.post('/api/guild/:id/yt/forget', auth, guildAccess, (req, res) => { ytcookies.forget(req.g.id); res.json({ ok: true }); });
+
+  app.post('/api/admin/yt/analyze', auth, wrap(async (req, res) => {
+    if (req.session.user.id !== OWNER_ID) return res.status(403).json({ error: 'Owner only.' });
+    if (!ytThrottle('__global')) return res.status(429).json({ error: 'Too many cookie checks. Try again in a few minutes.' });
+    try {
+      const r = await ytcookies.analyzeCookies('__global', req.body?.cookies);
+      if (r.youtubeOk && r.source === 'saved') music.clearYtBlock();
+      res.json(r);
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  }));
+  app.post('/api/admin/yt/save', auth, (req, res) => {
+    if (req.session.user.id !== OWNER_ID) return res.status(403).json({ error: 'Owner only.' });
+    try {
+      const meta = ytcookies.saveCookies('__global', req.body?.cookies);
+      music.clearYtBlock();
+      res.json({ ok: true, meta });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+  app.post('/api/admin/yt/forget', auth, (req, res) => {
+    if (req.session.user.id !== OWNER_ID) return res.status(403).json({ error: 'Owner only.' });
+    ytcookies.forget('__global'); res.json({ ok: true });
+  });
 
   app.use((err, req, res, next) => {
     console.error('[dashboard]', err?.message || err);

@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS starred(msg TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS eco(g TEXT, u TEXT, bal INTEGER DEFAULT 0, bank INTEGER DEFAULT 0, daily INTEGER DEFAULT 0, work INTEGER DEFAULT 0, PRIMARY KEY(g,u));
 CREATE TABLE IF NOT EXISTS rroles(g TEXT, msg TEXT, emoji TEXT, role TEXT, PRIMARY KEY(msg,emoji));
 CREATE TABLE IF NOT EXISTS giveaways(id TEXT PRIMARY KEY, g TEXT, ch TEXT, prize TEXT, ends INTEGER, winners INTEGER, done INTEGER DEFAULT 0, bot TEXT);
+CREATE TABLE IF NOT EXISTS ytcookies(g TEXT PRIMARY KEY, cookies TEXT NOT NULL, meta TEXT, updated INTEGER);
 `);
 try { db.exec('ALTER TABLE giveaways ADD COLUMN bot TEXT'); } catch {}
 try { db.exec('ALTER TABLE custombots ADD COLUMN prefix TEXT'); } catch {}
