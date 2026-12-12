@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FreeBleed</string>
+    <string name="shortcut_server_short">Server URL</string>
+    <string name="shortcut_server_long">Change Server URL</string>
+    <string name="error_title">Could not load dashboard</string>
+    <string name="error_subtitle">Check your internet connection or verify that your FreeBleed server URL is running.</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_change_url">Server URL</string>
+    <string name="dialog_url_title">FreeBleed Server URL</string>
+    <string name="dialog_url_hint">https://...</string>
+    <string name="action_save">Save</string>
+    <string name="action_reset">Reset</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="error_invalid_url">Enter a valid https:// URL (or http://localhost).</string>
+</resources>

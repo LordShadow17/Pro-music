@@ -34,6 +34,7 @@ input[type=color]{padding:2px;height:40px;width:80px}
 @media(max-width:760px){.wrap{grid-template-columns:1fr}nav{display:none}}`;
 
 const page = (title, body, accent = '#5865F2') => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2311151c'/%3E%3Ccircle cx='32' cy='32' r='20' fill='%235865F2'/%3E%3Cpath d='M25 22h17v5H30v4h10v5H30v8h-5z' fill='%23e9e6dc'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;600;800&display=swap" rel="stylesheet">
 <style>${CSS}:root{--a:${/^#[0-9a-f]{6}$/i.test(accent) ? accent : '#5865F2'}}</style></head><body>${body}</body></html>`;
 

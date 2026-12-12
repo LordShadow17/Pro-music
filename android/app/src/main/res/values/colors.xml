@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_dark">#11151C</color>
+    <color name="surface_dark">#1B2230</color>
+    <color name="accent_blurple">#5865F2</color>
+    <color name="text_primary">#E9E6DC</color>
+    <color name="text_muted">#8C93A0</color>
+    <color name="ic_launcher_bg">#11151C</color>
+</resources>
