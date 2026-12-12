@@ -73,22 +73,27 @@ const put = (o, path, v) => path.split('.').reduce((x, k, i, a) => x[k] = i === 
 
 module.exports = (client, manager) => {
   const { CLIENT_SECRET, OWNER_ID, PORT } = process.env;
-  const CLIENT_ID = process.env.CLIENT_ID || client.user.id, DASHBOARD_URL = (process.env.DASHBOARD_URL || `http://localhost:${PORT || 3000}`).replace(/\/$/, '');
+  const CLIENT_ID = process.env.CLIENT_ID || client.user.id;
+  const rawUrl = process.env.DASHBOARD_URL || process.env.APP_URL || `http://localhost:${PORT || 3000}`;
+  const DASHBOARD_URL = rawUrl.replace(/\/$/, '');
   if (!CLIENT_SECRET) { console.warn('Dashboard disabled: set CLIENT_SECRET in .env (Discord Developer Portal, OAuth2 tab).'); return; }
-  const secure = DASHBOARD_URL.startsWith('https');
-  const origin = new URL(DASHBOARD_URL).origin, devHost = new URL(DASHBOARD_URL).host.toLowerCase();
-  const preHost = devHost.startsWith('ais-dev-') ? `ais-pre-${devHost.slice(8)}` : '';
-  const allowedHosts = new Set([devHost, preHost].filter(Boolean));
+  const secure = DASHBOARD_URL.startsWith('https') || !!process.env.K_SERVICE || !!process.env.APPLET_ID;
+  const origin = new URL(DASHBOARD_URL).origin, cfgHost = new URL(DASHBOARD_URL).host.toLowerCase();
+  const altHost = cfgHost.startsWith('ais-dev-') ? `ais-pre-${cfgHost.slice(8)}` : (cfgHost.startsWith('ais-pre-') ? `ais-dev-${cfgHost.slice(8)}` : '');
+  const appHost = (() => { try { return process.env.APP_URL ? new URL(process.env.APP_URL).host.toLowerCase() : ''; } catch { return ''; } })();
+  const appAlt = appHost.startsWith('ais-dev-') ? `ais-pre-${appHost.slice(8)}` : (appHost.startsWith('ais-pre-') ? `ais-dev-${appHost.slice(8)}` : '');
+  const allowedHosts = new Set([cfgHost, altHost, appHost, appAlt].filter(Boolean));
+  const isAllowedHost = h => !!h && (allowedHosts.has(h) || /^ais-(dev|pre)-v2r523pk5hgbo7caw7pg4g-[a-z0-9.-]+\.run\.app$/.test(h));
   const reqBase = req => {
     const fwd = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim().toLowerCase();
-    if (fwd && allowedHosts.has(fwd)) {
+    if (isAllowedHost(fwd)) {
       const proto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim().toLowerCase();
       return `${proto === 'https' || secure ? 'https' : 'http'}://${fwd}`;
     }
     return DASHBOARD_URL;
   };
   const app = express();
-  if (secure) app.set('trust proxy', 1);
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((req, res, next) => { res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'Cache-Control': 'no-store' }); next(); });
   app.use(express.json({ limit: '512kb' }));
@@ -98,7 +103,7 @@ module.exports = (client, manager) => {
       const reqHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim().toLowerCase();
       try {
         const oHost = new URL(o).host.toLowerCase();
-        if (oHost !== reqHost && !allowedHosts.has(oHost)) return res.status(403).json({ error: 'Cross-site request blocked.' });
+        if (oHost !== reqHost && !isAllowedHost(oHost)) return res.status(403).json({ error: 'Cross-site request blocked.' });
       } catch { return res.status(403).json({ error: 'Cross-site request blocked.' }); }
     }
     next();
@@ -122,7 +127,7 @@ module.exports = (client, manager) => {
     const redirectUri = `${reqBase(req)}/callback`;
     req.session.oauth = crypto.randomBytes(16).toString('hex');
     req.session.oauthRedirect = redirectUri;
-    res.redirect(`https://discord.com/oauth2/authorize?client_id=${CLIENT_ID}&response_type=code&scope=identify%20guilds&state=${req.session.oauth}&redirect_uri=${encodeURIComponent(redirectUri)}`);
+    req.session.save(() => res.redirect(`https://discord.com/oauth2/authorize?client_id=${CLIENT_ID}&response_type=code&scope=identify%20guilds&state=${req.session.oauth}&redirect_uri=${encodeURIComponent(redirectUri)}`));
   });
   app.get('/logout', (req, res) => req.session.destroy(() => res.redirect('/')));
   app.get('/callback', async (req, res) => {
@@ -139,7 +144,7 @@ module.exports = (client, manager) => {
       if (!user.id || !Array.isArray(guilds)) throw new Error('bad response');
       req.session.user = { id: user.id, username: user.username };
       req.session.guilds = guilds.map(g => ({ id: g.id, name: g.name, owner: !!g.owner, permissions: String(g.permissions || '0') }));
-      res.redirect('/dashboard');
+      req.session.save(() => res.redirect('/dashboard'));
     } catch { res.status(500).send('Login failed. Check CLIENT_ID, CLIENT_SECRET and the redirect URL.'); }
   });
 
